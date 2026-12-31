@@ -122,15 +122,15 @@ def render(d):
 
     for title, kind, note in (("Likely keys", "Key", "Found by Gitleaks in all files and the full history, and by DeepSecrets in the latest version. The values are hidden. A key that was ever committed can still be read from the history, so revoke it even if the file is gone."),
                               ("Risky code", "Code", "Found by Semgrep and zizmor in the latest version of each repo, most serious first. The descriptions and levels are theirs. These are places to look at, not proof of a hole." + (f" {n(s['code_not_read'], 'code file')} left out: tests, copied-in libraries, minified and very large files." if s.get("code_not_read") else "")),
-                              ("Unlikely keys", "Unlikely key", "These look a bit like a key, but the text looks like a placeholder or isn't random enough, DeepSecrets isn't sure, or the token has expired.")):
+                              ("Unlikely keys", "Unlikely key", "These look a bit like a key, but the text looks like a placeholder or a checksum, or isn't random enough, DeepSecrets isn't sure, or the token has expired.")):
         section(title, note)
         found = {}
         for m in d["matches"]:
             if m["kind"] == kind:
-                found.setdefault(m["rule"], []).append(m)
-        for rule, ms in found.items():
+                found.setdefault((m["rule"], m.get("level")), []).append(m)
+        for (rule, _), ms in found.items():
             level = f", {ms[0]['level'].lower()}" if ms[0].get("level") else ""
-            say(*[""] * (rule != next(iter(found))), f"  {rule}  [{ms[0]['tool']}{level}]  {n(sum(m['places'] for m in ms), 'place')}")
+            say(*[""] * (ms is not next(iter(found.values()))), f"  {rule}  [{ms[0]['tool']}{level}]  {n(sum(m['places'] for m in ms), 'place')}")
             wrap(ms[0]["says"], "  ")
             if ms[0]["more"]:
                 say(f"  {ms[0]['more']}")

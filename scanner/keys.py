@@ -56,7 +56,8 @@ def still_in(folder, token, files):
     return found
 
 # All branches and tags, and also what someone typed while solving a merge conflict, which a plain log leaves out.
-HISTORY = "--full-history --all --remerge-diff"
+# Gitleaks takes the prefix of such a file for a part of its path. No path in Git can start with .git/, so that shows which ones to correct.
+HISTORY = "--full-history --all --remerge-diff --dst-prefix=.git/"
 
 def gitleaks(folder, config):
     """Every match. A repo can't hide its own keys: its ignore file and its gitleaks:allow comments don't count."""
@@ -64,7 +65,10 @@ def gitleaks(folder, config):
         out = f"{tmp}/found.json"
         subprocess.run(["gitleaks", "git", "--config", config, "--no-banner", "--exit-code", "0", "--log-level", "error", "--max-target-megabytes", "5", "--ignore-gitleaks-allow", "--log-opts", HISTORY,
                         "--report-format", "json", "--report-path", out, f"{os.path.abspath(folder)}/.git"], check=True, capture_output=True, timeout=1800, cwd=tmp, env=PLAIN)
-        return json.load(open(out)) or []
+        found = json.load(open(out)) or []
+    for x in found:
+        x["File"] = x["File"].removeprefix(".git/")
+    return found
 
 def rule_texts(config):
     """What each Gitleaks rule looks for, in its makers' words."""
@@ -84,12 +88,32 @@ def counts_up(secret):
     found = [int(secret[i:i + 2], 16) for i in range(0, len(secret) - 1, 2)] if re.fullmatch(r"[0-9a-fA-F]+", secret) else []
     return len(found) > 7 and sum(b - a == 1 for a, b in zip(found, found[1:])) > len(found) * 0.6
 
+def key_part(secret):
+    """What would be the key in a match. In user:password that is the password, but some services take a key as the user name, with any word or nothing after it."""
+    user, _, password = secret.rpartition(":")
+    return user if len(password) < 2 or re.search(r"(?i)(?=[a-z]*\d+[a-z])[a-z\d]{12,}", user) else password
+
+def placeholder(secret, choices, sure=False):
+    """Whether a match holds the text of a placeholder, such as YOUR_API_KEY_HERE. When DeepSecrets is sure, numbers don't count: Summer1234567 can be a real password."""
+    return any(not (sure and re.search(r"\d", m[0])) for m in re.finditer(choices.get("placeholder") or r"(?!)", secret, re.I))
+
 def made_up(secret, choices):
     """Whether a match reads like a name or a placeholder, such as your-api-key-here or ed25519.PrivateKey, and not like a random key."""
-    if re.search(choices.get("placeholder") or r"(?!)", secret, re.I) or counts_up(secret):
+    if placeholder(secret, choices) or counts_up(secret):
         return True
     words = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", secret)
     return not re.search(r"\d", secret) and len(words) > 1 and sum(map(len, words)) / len(words) >= 4
+
+def harmless(secret, file, text):
+    """Whether the lines of a match show that it is no key: a checksum in CocoaPods' lock file, the version and build of a Conda package
+    (2.6.0=pyhd8ed1ab_0), or a name that a database tool made up for a table ("3f2a…"."id" AS "3f2a…_id")."""
+    it = re.escape(secret)
+    return bool(re.search(r"(^|/)(Podfile|Manifest)\.lock$", file) and re.fullmatch(r"[0-9a-f]{40}", secret) and re.search(rf"(?m)^ *[^\s:]+: {it}", text)
+                or re.fullmatch(r"\d+[a-z]?(\.\w+)*=[\w.]*_\d+", secret) or re.search(rf"""(["`]){it}\1\.\1\w+\1 AS """, text, re.I))
+
+def lines_of(folder, hit):
+    """The whole lines that a match is on. DeepSecrets counts them in the latest version."""
+    return "\n".join(git(folder, "show", f"{'HEAD' if 'Sure' in hit else hit['Commit']}:{hit['File']}").split("\n")[hit["StartLine"] - 1:hit["EndLine"]])
 
 def in_tests(file):
     """Whether a file is a test, an example or documentation, going by its path."""
@@ -148,7 +172,7 @@ def key_matches(folder, config, choices, more=()):
                 if p["file"] in files:
                     p["branches"] = branches.get(p["file"], [])
         sure = max((x["Sure"] for x in hits if "Sure" in x), default=0) >= choices.get("sure_enough", 5)
-        weak = not sure and (deep or rule in broad and (random < choices["random_enough_hex" if HEX.fullmatch(secret) else "random_enough"] or made_up(secret, choices))) or bool(ends and ends < today)
+        weak = placeholder(key_part(secret), choices, sure) or not sure and (deep or rule in broad and (random < choices["random_enough_hex" if HEX.fullmatch(secret) else "random_enough"] or made_up(secret, choices) or all(harmless(secret, x["File"], lines_of(folder, x)) for x in hits))) or bool(ends and ends < today)
         for p in places:
             p["code"] = shown(p["code"], not weak, secret)
         row = {"kind": "Unlikely key" if weak else "Key", "rule": rule, "tool": "DeepSecrets" if deep else "Gitleaks", "says": best.get("Says", ""), "random": round(random, 1), "expires": ends, "test": all(in_tests(p["file"]) for p in places), "places": places}

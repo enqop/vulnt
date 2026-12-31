@@ -4,7 +4,7 @@ from collections import defaultdict
 from importlib import metadata
 import yaml
 from .keys import in_tests, shown
-from .repos import PLAIN, blame, git
+from .repos import PLAIN, blame, files_in, git
 
 LANGUAGES = {"py": "python", "js": "javascript", "jsx": "javascript", "mjs": "javascript", "cjs": "javascript", "ts": "typescript", "tsx": "typescript", "java": "java", "kt": "kotlin", "php": "php",
              "go": "go", "rb": "ruby", "cs": "csharp", "c": "c", "cpp": "cpp", "rs": "rust", "swift": "swift", "sh": "bash", "scala": "scala", "dart": "dart", "liquid": "liquid", "gd": "gdscript"}
@@ -104,10 +104,39 @@ def by_repo(report, group):
             found[r]["scanned"].append(f)
     return found
 
+def commands(x, key="", hook=False):
+    """Every command below "hooks" in the content of a JSON file, at any depth."""
+    if isinstance(x, dict):
+        return [t for k, v in x.items() for t in commands(v, k, hook or k == "hooks")]
+    if isinstance(x, list):
+        return [t for v in x for t in commands(v, key, hook)]
+    return [x] if hook and key in ("command", "args") and isinstance(x, str) else []
+
+def hooks_in(path):
+    """What the hooks of Claude Code or Cursor in this file run. Settings and plugins list them in JSON files of any name, and skills at the top of a .md file."""
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return []
+    if path.lower().endswith(".md"):
+        return text.partition("\n---")[0].split("\nhooks:")[1:] if text.startswith("---\n") else []
+    try:
+        return commands(json.loads(text))
+    except (ValueError, RecursionError):  # such as JSON with comments
+        return text.split('"hooks"')[1:]
+
+def agent_hooks(folder, files):
+    """Which of these files a coding agent may run as hooks: those in its own folder, and those that a hook anywhere in the repo names."""
+    own = {f for f in files if re.search(r"(^|/)\.(claude|cursor)/", f)}
+    lists = [f for f in files_in(folder) if f.lower().endswith((".json", ".jsonc", ".md"))] if files - own else []
+    ran = "\n".join(text for f in lists for text in hooks_in(f"{folder}/{f}"))
+    return own | {f for f in files - own if re.search(rf"(?<![\w.-]){re.escape(os.path.basename(f))}(?![\w.-])", ran)}
+
 def semgrep_matches(home, ready, rules, names, tmp, choices, warn, failed):
     """({(repo, rule): {(file, line)}}, {the files it read}) from Semgrep. names: the rules' full names.
     What it said about a repo is kept, and used again as long as the repo, the rules and Semgrep are the same."""
-    spots, unread, scanned = defaultdict(set), set(), set()
+    spots, unread, scanned, others = defaultdict(set), set(), set(), set()
     def full(check):  # Semgrep puts the folder of the rules file in front
         parts = check.split(".")
         return next((n for i in range(len(parts)) if (n := ".".join(parts[i:])) in names), check)
@@ -140,17 +169,24 @@ def semgrep_matches(home, ready, rules, names, tmp, choices, warn, failed):
     for r, about in found.items():
         unread |= {f"{r}/{f}" for f in about["unread"]}
         scanned |= {f"{r}/{f}" for f in about["scanned"]}
+        about_hooks = lambda check: short(full(check)).startswith("hooks-")
+        hooks = agent_hooks(f"{home}/{r}", {f for check, f, *_ in about["results"] if about_hooks(check)})
         for check, f, n, end in about["results"]:
             rule = full(check)
             lines = open(f"{home}/{r}/{f}", errors="replace").read().splitlines()
             here = lines[n - 1] if n <= len(lines) else ""
             if any(fnmatch.fnmatch(f, s) for s in choices["skip_files"]) or any(s["rule"] == short(rule) and re.search(s["line"], here) for s in choices.get("skip_lines", [])):
                 continue
+            if about_hooks(check) and f not in hooks:  # these rules are wrong about other scripts
+                others.add(f"{r}/{f}")
+                continue
             if re.fullmatch(r"[\s-]*run:\s*[|>][+-]?\s*", here):  # a workflow script block: point at the line inside it that takes the input
                 n = next((i for i in range(n, min(end, len(lines)) + 1) if "${{" in lines[i - 1]), n)
             spots[(r, rule)].add((f, n))
     if unread:
         warn(f"Semgrep could not fully read {len(unread)} file{'s' * (len(unread) != 1)}, for example {min(unread)}")
+    if others:
+        warn(f"Semgrep's rules for the hooks of Claude Code and Cursor also matched {len(others)} file{'s' * (len(others) != 1)} that no hook names, for example {min(others)}. Those matches were left out")
     return spots, scanned
 
 def zizmor(home, repos):
@@ -176,7 +212,8 @@ def workflow_matches(home, files, choices, warn, failed):
         warn(f"{len(unread)} workflow file{'s are' if len(unread) != 1 else ' is'} not valid YAML and could not be checked, for example {min(unread)}")
     for report in in_groups(lambda group: zizmor(home, group), [r for r in files if any(map(WORKFLOW.fullmatch, files[r]))], failed):
         for x in report:
-            place = next(l for l in x["locations"] if l["symbolic"]["kind"] == "Primary")
+            kinds = ("Related", "Primary") if x["ident"] == "secrets-inherit" else ("Primary",)  # its main place is the job's "uses", and the line to change is beside it
+            place = next(l for kind in kinds for l in x["locations"] if l["symbolic"]["kind"] == kind)
             path = place["symbolic"]["key"].get("Local", {}).get("verbatim_path")
             if path and x["determinations"]["confidence"].upper() in confidence:  # also when a comment in the file asks to ignore it
                 r, f = os.path.normpath(path).split("/", 1)
@@ -192,16 +229,21 @@ def rule_texts(rules):
     """What each Semgrep rule looks for and how serious it is, in its makers' words."""
     return {r["id"]: {"says": " ".join(r.get("message", "").split()), "more": next((u for u in (r.get("metadata") or {}).get("references") or [] if str(u).startswith("https://")), ""), "level": LEVELS.get(str(r.get("severity")).upper(), "Low")} for r in rules}
 
-def merge(semgrep, zizmor):
-    """{(repo, rule): (tool, places)}. When both tools flag exactly the same lines, that is one finding with both names."""
-    found = {k: ("Semgrep", at) for k, at in semgrep.items()}
-    for (r, rule), at in zizmor.items():
-        same = next((k for k, (tool, there) in found.items() if k[0] == r and tool == "Semgrep" and there == at), None)
-        if same:
-            del found[same]
-            found[(r, f"{same[1]} / {rule}")] = ("Semgrep, zizmor", at)
-        else:
-            found[(r, rule)] = ("zizmor", at)
+def merge(semgrep, zizmor, says):
+    """{(repo, rules): (tools, places)}. Rules with the same name are one finding for each level, and a line that several of them flag gets the highest.
+    When both tools flag exactly the same lines, that is one finding with both names."""
+    flagged, found = defaultdict(list), {}  # {(repo, short name): [(tool, rule, places)]}
+    for (r, rule), at in semgrep.items():
+        flagged[r, short(rule)].append(("Semgrep", rule, at))
+    for (r, rule), at in sorted(zizmor.items(), key=lambda x: x[0] not in flagged):
+        same = next((k for k, hits in flagged.items() if k[0] == r and {tool for tool, *_ in hits} == {"Semgrep"} and set().union(*(there for *_, there in hits)) == at), (r, rule))
+        flagged[(r, rule) if (r, rule) in flagged else same].append(("zizmor", rule, at))
+    for (r, _), hits in flagged.items():
+        level = {p: max((says.get(rule, {}).get("level", "Low") for _, rule, at in hits if p in at), key=ORDER.index) for p in set().union(*(at for *_, at in hits))}
+        for l in set(level.values()):
+            places = {p for p in level if level[p] == l}
+            some = [(tool, rule) for tool, rule, at in hits if at & places]
+            found[(r, " / ".join(rule for _, rule in some))] = (", ".join(dict.fromkeys(tool for tool, _ in some)), places)
     return found
 
 def not_read(files, scanned, rules):

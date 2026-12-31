@@ -51,8 +51,8 @@ libraries, minified and very large files.
 
 UNLIKELY KEYS
 =============
-These look a bit like a key, but the text looks like a placeholder or isn't random enough, DeepSecrets isn't
-sure, or the token has expired.
+These look a bit like a key, but the text looks like a placeholder or a checksum, or isn't random enough,
+DeepSecrets isn't sure, or the token has expired.
 
   None found.
 

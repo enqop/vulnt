@@ -6,8 +6,8 @@ skip = []            # names of repos to leave out
 active_days = 365    # a repo is active when a person committed to it within this many days, and parked otherwise
 
 [keys]
-# A match is listed as an unlikely key when its token has expired, or when one of these broad rules matched
-# a placeholder, or text that isn't random enough (bits per character, as Gitleaks measures it).
+# A match is listed as an unlikely key when its token has expired, when it is a placeholder, or when one of these broad rules
+# matched text that isn't random enough (bits per character, as Gitleaks measures it).
 broad_rules = ["generic-api-key", "private-key"]
 random_enough = 3.5
 random_enough_hex = 3.0    # for text of only 0-9 and a-f, which never goes above 4
@@ -19,7 +19,7 @@ confidence = ["MEDIUM", "HIGH"]    # which Semgrep and zizmor findings to use, b
 audit_rules = false                # true adds Semgrep's "have a look here" rules, which find many harmless lines
 skip_files = ["gradlew", "*/gradlew", "mvnw", "*/mvnw", "*/Pods/*"]    # stock build scripts and copied-in libraries
 # Not checked for risky code, in the way .gitignore writes it. A repo's own .semgrepignore doesn't count.
-skip_folders = ["node_modules/", "vendor/", "Pods/", ".venv/", ".yarn/", "test/", "tests/", "__tests__/", "testdata/", "*_test.go", "*.test.*", "*.spec.*", "*.min.js"]
+skip_folders = ["node_modules/", "vendor/", "Pods/", ".venv/", ".yarn/", "test/", "tests/", "__tests__/", "testdata/", "*_test.go", "test_*.py", "conftest.py", "*.test.*", "*.spec.*", "*.min.js"]
 
 [[code.skip_lines]]                # calls to your own computer are not insecure requests
 rule = "react-insecure-request"

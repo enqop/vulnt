@@ -1,5 +1,5 @@
 """Run: .venv/bin/python -m pip install pytest && .venv/bin/python -m pytest -q    (the key tests need gitleaks)"""
-import datetime, json, os, random, shutil, string, subprocess, tomllib
+import base64, datetime, json, os, random, shutil, string, subprocess, tomllib
 import pytest
 from scanner import __main__ as command, code, compare, cves, deep, keys, report, repos as github, scan, setup, tree, updates
 
@@ -110,8 +110,21 @@ def test_renovate_dashboard_and_setup():
 
 def test_same_lines_from_two_tools_are_one_finding():
     at = {("ci.yml", 3)}
-    assert code.merge({("demo", "a"): at}, {("demo", "b"): at}) == {("demo", "a / b"): ("Semgrep, zizmor", at)}
-    assert len(code.merge({("demo", "a"): at}, {("demo", "b"): {("ci.yml", 4)}})) == 2
+    assert code.merge({("demo", "a"): at}, {("demo", "b"): at}, {}) == {("demo", "a / b"): ("Semgrep, zizmor", at)}
+    assert len(code.merge({("demo", "a"): at}, {("demo", "b"): {("ci.yml", 4)}}, {})) == 2
+
+def test_a_line_that_rules_with_the_same_name_flag_is_listed_once_at_the_highest_level():
+    says = {rule: {"level": level} for rule, level in (("java.xss", "High"), ("js.xss", "Medium"), ("py.xss", "Medium"), ("xss", "Medium"), ("go.xss", "Low"))}
+    a, b, c, d = (("a.java", 1), ("b.js", 2), ("c.py", 3), ("d.go", 4))
+    assert code.merge({("demo", "js.xss"): {a, b}, ("demo", "java.xss"): {a}, ("demo", "py.xss"): {c}, ("demo", "go.xss"): {d}, ("web", "js.xss"): {b}}, {}, says) == {
+        ("demo", "js.xss / java.xss"): ("Semgrep", {a}), ("demo", "js.xss / py.xss"): ("Semgrep", {b, c}), ("demo", "go.xss"): ("Semgrep", {d}), ("web", "js.xss"): ("Semgrep", {b})}
+    assert code.merge({("demo", "java.xss"): {a}}, {("demo", "xss"): {a, b}}, says) == {("demo", "java.xss / xss"): ("Semgrep, zizmor", {a}), ("demo", "xss"): ("zizmor", {b})}
+    # a rule with the same name goes before one that only flags the same lines, and those must be all lines of that name
+    assert code.merge({("demo", "java.xss"): {a}}, {("demo", "other"): {a}, ("demo", "xss"): {a, b}}, says) == {("demo", "java.xss / xss"): ("Semgrep, zizmor", {a}), ("demo", "xss"): ("zizmor", {b}), ("demo", "other"): ("zizmor", {a})}
+    assert code.merge({("demo", "js.xss"): {b}, ("demo", "py.xss"): {c}}, {("demo", "other"): {b, c}, ("demo", "third"): {b, c}, ("web", "other"): {b, c}}, says) == {
+        ("demo", "js.xss / py.xss / other"): ("Semgrep, zizmor", {b, c}), ("demo", "third"): ("zizmor", {b, c}), ("web", "other"): ("zizmor", {b, c})}
+    assert code.merge({("web", "py.other"): {a}, ("demo", "js.xss"): {b}, ("web", "js.xss"): {b}}, {("web", "xss"): {a}, ("demo", "third"): {a}}, says) == {
+        ("web", "py.other"): ("Semgrep", {a}), ("demo", "js.xss"): ("Semgrep", {b}), ("web", "js.xss / xss"): ("Semgrep, zizmor", {a, b}), ("demo", "third"): ("zizmor", {a})}
 
 # ---------- keys ----------
 
@@ -210,6 +223,31 @@ def test_changes():
     assert compare.changes(None, now) == []
     assert [(c["change"], c["what"]) for c in compare.changes(before, now)] == [("New", "key"), ("New", "vulnerability")]
     assert compare.changes(now, results(repos=[], matches=[], cves=[])) == [{"change": "Gone", "what": "repo", "repo": "demo", "text": "demo"}]
+    assert compare.changes(results(repos=[], matches=[], cves=[]), now) == [{"change": "New", "what": "repo", "repo": "demo", "text": "demo"}]
+
+def test_changes_in_risky_code_go_by_rule_and_file():
+    def scan_of(*found, **more):  # each finding: a rule and its files
+        ids = [(f"{n}", rule, files) for n, (rule, *files) in enumerate(found)]
+        return results(matches=[results()["matches"][0] | {"kind": "Code", "id": i, "rule": rule, "file": files[0]} for i, rule, files in ids], places=[{"match_id": i, "file": f} for i, _, files in ids for f in files], **more)
+    said = lambda a, b: [(c["change"], c["what"], c["repo"], c["text"]) for c in compare.changes(a, b)]
+    new, gone = lambda text: [("New", "code", "demo", text)], lambda text: [("Gone", "code", "demo", text)]
+    one, two = scan_of(["md5", "a.go"]), scan_of(["md5", "a.go", "b.java", "b.java"])
+    assert said(one, two) == new("md5 in b.java") and said(two, one) == gone("md5 in b.java")
+    assert said(two, scan_of(["md5", "b.java"], ["md5", "a.go"])) == []
+    # the two tools share a finding only as long as they flag the same lines in the whole repo
+    both, apart = scan_of(["shell / template", "ci.yml"]), scan_of(["shell", "ci.yml"], ["template", "ci.yml", "other.yml"])
+    assert said(both, apart) == new("template in other.yml") and said(apart, both) == gone("template in other.yml")
+    assert said(one, both) == new("shell / template in ci.yml") + gone("md5 in a.go")
+    assert said(scan_of(["shell", "ci.yml"]), both) == new("template in ci.yml") and said(both, scan_of(["shell", "ci.yml"])) == gone("template in ci.yml")
+    assert said(one, two | {"summary": {**two["summary"], "incomplete": {"demo": ["x"]}}}) == [] and said(one, scan_of(repos=[])) == [("Gone", "repo", "demo", "demo")]
+    key = lambda i, **more: results(matches=[results()["matches"][0] | {"id": i} | more], places=[{"match_id": i, "file": "a.py"}])
+    assert [c[::3] for c in said(key("k1"), key("k2"))] == [("New", "github-pat in a.py"), ("Gone", "github-pat in a.py")]  # one file can hold several keys
+
+def test_report_lists_a_rule_by_level():
+    finding = results()["matches"][0] | {"kind": "Code", "tool": "Semgrep", "rule": "xss"}
+    data = results(matches=[finding | {"id": i, "level": level} for i, level in (("h1", "High"), ("h2", "High"), ("m", "Medium"))], places=[results()["places"][0] | {"match_id": i} for i in ("h1", "h2", "m")])
+    text = report.render(data)
+    assert text.count("\n  xss  [Semgrep, high]  2 places\n") == text.count("\n\n  xss  [Semgrep, medium]  1 place\n") == 1 and "look at, not proof of a hole.\n\n  xss" in text.replace("\nlevels are", " levels are")
 
 def test_report():
     text = report.render(results(changes=[{"change": "Gone", "what": "repo", "repo": "old", "text": "old"}]))
@@ -814,3 +852,164 @@ def test_a_password_that_was_matched_in_part_is_hidden_whole():
     assert keys.without("k = 'abcd1234 (more of it…", {"abcd1234"}) == f"k = '{d}…"
     data = scan.hide({"code": "k = 'ABCDEFGH1234~rest'", "file": "a.py"}, {"ABCDEFGH1234"})
     assert data == {"code": f"k = '{d}'", "file": "a.py"}
+
+# ---------- false alarms ----------
+
+def write(folder, **files):
+    for f, text in files.items():
+        (folder / f).parent.mkdir(parents=True, exist_ok=True)
+        (folder / f).write_text(text)
+
+def test_rules_for_the_hooks_of_coding_agents_leave_other_scripts_alone(repo, monkeypatch, tmp_path):
+    folder, rules, commit = repo
+    hook = lambda *commands, **more: json.dumps({"hooks": {"Stop": [{"matcher": "matched.sh", "hooks": [{"type": "command", "command": c, **more} for c in commands]}]}, "permissions": {"allow": ["Bash(./deploy.sh)"]}})
+    lists = {".claude/settings.json": hook('"$CLAUDE_PROJECT_DIR"/scripts/format.sh --all', "prüfen.sh", "we(ird.sh"), "web/.cursor/hooks.json": json.dumps({"hooks": {"stop": [{"command": "tools/cursor.py"}]}}),
+             "a/.claude-plugin/plugin.json": json.dumps({"hooks": "./config/any.json"}), "a/config/any.json": "\ufeff" + hook("plugin.sh"), "market.JSON": json.dumps({"plugins": [{"hooks": {"Stop": [{"hooks": [{"command": "node", "args": ["x/market.sh"]}]}]}}]}),
+             "b/settings.jsonc": '// readme.sh\n{"hooks": {"stop": [{"command": "comment.sh"}]}}', "deep.json": '{"hooks": "deep.sh", "x": ' + "[" * 200_000, "skills/x/SKILL.md": "---\nname: x\nhooks:\n  Stop:\n    - hooks:\n        - command: ./skill.sh\n---\nRun `readme.sh`\n",
+             "README.md": "Run\nhooks: readme.sh\n---\n", "b.md": "---\nname: readme.sh\n---\nhooks: readme.sh\n", "package.json": json.dumps({"husky": {"hooks": {"pre-push": "./deploy.sh"}}, "command": "deploy.sh"}), "bad.json": "deploy.sh", "odd.json": json.dumps({"hooks": [{"command": 5}, {"command": None}, "deploy.sh"]}), "note.txt": hook("deploy.sh"), "gone.json": hook("gone.sh")}
+    hooks = [".claude/hooks/check.sh", "web/.cursor/a.sh", "scripts/format.sh", "prüfen.sh", "we(ird.sh", "tools/cursor.py", "a/plugin.sh", "market.sh", "comment.sh", "deep.sh", "skill.sh"]
+    others = ["deploy.sh", "readme.sh", "matched.sh", "gone.sh", "conftest.py", "my.claude/b.sh", "scripts/mat.sh", "all", "tools/cursor"]
+    write(folder, **lists, **{f: "eval $1\n" for f in hooks + others + ["gradlew"]})
+    subprocess.run(["git", "-C", folder, "add", "-f", "."], check=True)  # your own Git settings may leave out .claude
+    commit(x="1")
+    (folder / "gone.json").unlink()
+    found = [{"path": f"demo/{f}", "check_id": f"tmp.ai.{rule}", "start": {"line": 1}, "end": {"line": 1}} for f in hooks + others + ["gradlew"] for rule in ("hooks-eval", "hooksmith")]
+    monkeypatch.setattr(code, "semgrep", lambda *a: ({"results": found, "errors": []}, ""))
+    said = []
+    look = lambda: code.semgrep_matches(str(tmp_path), ["demo"], str(rules), {"ai.hooks-eval", "ai.hooksmith"}, str(tmp_path), {"skip_files": ["gradlew"]}, said.append, pytest.fail)[0]
+    assert look() == {("demo", "ai.hooks-eval"): {(f, 1) for f in hooks}, ("demo", "ai.hooksmith"): {(f, 1) for f in hooks + others}}
+    assert said == ["Semgrep's rules for the hooks of Claude Code and Cursor also matched 9 files that no hook names, for example demo/all. Those matches were left out"]
+    monkeypatch.setattr(code, "files_in", pytest.fail)  # nothing else is read when no other file has such a match
+    found[:] = [x for x in found if x["check_id"].endswith("hooksmith") or x["path"].endswith("check.sh")]
+    rules.write_text("new")
+    assert look()["demo", "ai.hooks-eval"] == {(hooks[0], 1)}
+
+def test_python_tests_are_not_checked_for_risky_code(repo):
+    folder, _, _ = repo
+    tests, others = ["test_a.py", "app/test_b.py", "app/conftest.py"], ["app/latest_b.py", "app/test.py", "app/test_b.js", "app/myconftest.py"]
+    (folder / ".gitignore").write_text("\n".join(tomllib.load(open(f"{ROOT}/vulnt.toml", "rb"))["code"]["skip_folders"]))  # Semgrep reads the list in the same way
+    assert subprocess.run(["git", "-C", folder, "check-ignore", *tests, *others], capture_output=True, text=True).stdout.split() == tests
+
+HASH = "3f2a9c7be15d4806a7c3e9f1b2d85c60479ae1f3"
+
+def test_what_its_lines_show_to_be_no_key():
+    pod, build, sql = f"SPEC CHECKSUMS:\n  DemoAuth: {HASH}\n", "2.6.0=pyhd8ed1ab_0", f'SELECT "{HASH}"."id" AS "{HASH}_id"'
+    for secret, file, text in ((HASH, "ios/Podfile.lock", pod), (HASH, "Manifest.lock", pod), (build, "env.yaml", ""), ("9e=h166bdaf_1", "env.yaml", ""), ("1.12.1=py3.9_cuda11.3_0", "env.yaml", ""), (HASH, "q.ts", sql), (HASH, "q.sql", sql.replace('"', "`").lower())):
+        assert keys.harmless(secret, file, text), (secret, file)
+    for secret, file, text in ((HASH, "config.yaml", pod), (HASH, "MyPodfile.lock", pod), (HASH, "Podfile.lock", f"  :git: https://{HASH}@example.com/a.git"), (HASH, "Podfile.lock", f"  a: https://x:{HASH}"), (HASH[:32], "Podfile.lock", f"  a: {HASH[:32]}"),
+                               ("hR7=kq2_9", "env.yaml", ""), ("2.6.0=hR7kq2ZpWm9", "env.yaml", ""), (HASH, "q.sql", f'SELECT "{HASH}" AS "token"'), (HASH, "q.sql", f'"{HASH}"."id"')):
+        assert not keys.harmless(secret, file, text), (secret, file, text)
+
+@needs_gitleaks
+def test_checksums_builds_table_names_and_placeholders_are_unlikely_keys(repo):
+    folder, rules, commit = repo
+    real, other, used = random_text(2, string.ascii_letters + string.digits, 24), HASH[::-1], HASH[20:] + HASH[:20]
+    curl = "curl {} https://api.example.com/v1\n"
+    write(folder, **{"Podfile.lock": f"SPEC CHECKSUMS:\n  DemoAuth: {HASH}\n  DemoToken: {other}\n", "env.yaml": "dependencies:\n  - google-auth=2.6.0=pyhd8ed1ab_0\n", "q.sql": f'SELECT\n  "users"."oauthId" AS "users_oauthId",\n  "{HASH[1:]}a"."name" AS "{HASH[1:]}a_name"\n',
+                     "a.md": curl.format('-H "Authorization: Bearer YOUR_API_KEY_HERE"'), "b.md": curl.format('-u "admin:YOUR_PASSWORD_HERE"'), "c.md": curl.format(f'-H "Authorization: Bearer {real}"'), "d.md": curl.format('-u "me@example.com:hR7kq2ZpWm9"'), "e.md": curl.format('-u "YOUR_TOKEN_HERE:"'), "config.yaml": f"api_token: {other}\n",
+                     "q.ts": f'// all users\nconst q = `SELECT "{used}"."oauthId" AS "{used}_oauthId", "{used}"."name" AS "{used}_name"`\nconst api_key = "{used}"\n'})
+    commit(x="1")
+    (folder / "q.sql").unlink()  # it is still in the history
+    commit(x="2")
+    unsure = {"RuleID": "entropy", "Secret": HASH, "File": "Podfile.lock", "StartLine": 2, "EndLine": 2, "Commit": "gone", "Date": "2026-01-01", "Entropy": 3.9, "Sure": 1}  # as DeepSecrets says it
+    rows, secrets = keys.key_matches(str(folder), keys.wider(str(rules), str(rules) + ".wide", CHOICES), CHOICES, [unsure])
+    found = lambda kind: sorted((r["rule"], p["file"], p["line"]) for r in rows if r["kind"] == kind for p in r["places"])
+    assert found("Unlikely key") == [("curl-auth-header", "a.md", 1), ("curl-auth-user", "b.md", 1), ("curl-auth-user", "e.md", 1), ("generic-api-key", "Podfile.lock", 2), ("generic-api-key", "env.yaml", 2), ("generic-api-key", "q.sql", 2)]
+    assert found("Key") == [("curl-auth-header", "c.md", 1), ("curl-auth-user", "d.md", 1), ("generic-api-key", "Podfile.lock", 3), ("generic-api-key", "config.yaml", 1), ("generic-api-key", "q.ts", 2)]  # what is also used as a key, elsewhere or in the same file, stays one
+    assert {real, other, used} <= secrets
+
+@needs_gitleaks
+def test_a_placeholder_stays_one_when_deepsecrets_is_sure(repo, monkeypatch, tmp_path):
+    folder, rules, commit = repo
+    likely, unlikely = "Key", "Unlikely key"
+    # in curl -u user:password: what DeepSecrets takes for the password, and how that and the whole should be listed
+    cases = {"me@example.com:YOUR_API_KEY_HERE": ("YOUR_API_KEY_HERE", {unlikely}), "admin:YOUR_PASSWORD": ("YOUR_PASSWORD", {unlikely}), "serviceaccount2024:<password>": ("<password>", {unlikely}), "YOUR_TOKEN_HERE:": ("https://api.example.com/v1", {unlikely}), "YOUR-TOKEN:x": ("x", {unlikely}),
+             "joe:hR7kq2ZpWm9": ("hR7kq2ZpWm9", {likely}), "me@example.com:Summer1234567": ("Summer1234567", {likely}), "a7c3e9f1b2d8:dummy": ("dummy", {likely, unlikely}), "sk_live_hR7kq2ZpWm9x:": ("https://api.example.com/v1", {likely}), "a7c3e9f1b2d85c60:x": ("x", {likely})}
+    lines = {f"{n}.sh": f'curl -u "{user}" https://api.example.com/v1' for n, user in enumerate(cases)}
+    write(folder, **{f: f"{line}\n" for f, line in lines.items()})
+    commit(x="1")
+    look, _ = sure_of(folder, monkeypatch, tmp_path, *([f, 1, (at := line.rindex(text, 0, None if "://" in text else line.index(" https"))) + 1, 1, at + len(text) + 1, 10, "Secret in code: Dangerous condition"] for (f, line), (text, _) in zip(lines.items(), cases.values())))
+    rows, _ = keys.key_matches(str(folder), str(rules), CHOICES, look())
+    assert {user: {r["kind"] for r in rows for p in r["places"] if p["file"] == f} for user, f in zip(cases, lines)} == {user: kinds for user, (_, kinds) in cases.items()}
+
+def test_which_part_of_a_match_is_the_key():
+    for secret, wanted in (("YOUR_KEY", "YOUR_KEY"), (":YOUR_KEY", "YOUR_KEY"), ("joe:YOUR_KEY", "YOUR_KEY"), ("joe:ab", "ab"), ("YOUR_KEY:", "YOUR_KEY"), ('"YOUR_KEY:"', '"YOUR_KEY'), ("YOUR_KEY:X", "YOUR_KEY"),
+                           ("a7c3e9f1b2d8:dummy", "a7c3e9f1b2d8"), ("AC3E9F1B2D85:dummy", "AC3E9F1B2D85"), ("sk_live_hR7kq2ZpWm9x:dummy", "sk_live_hR7kq2ZpWm9x"), ("a7c3e9f1b2d:dummy", "dummy"), ("serviceaccount2024:dummy", "dummy"), ("me@example.com:dummy", "dummy")):
+        assert keys.key_part(secret) == wanted
+    assert [keys.placeholder(s, CHOICES, sure) for sure in (False, True) for s in ("Summer1234567", "YOUR_KEY_1", "1234567-dummy", "hR7kq2ZpWm9")] == [True, True, True, False, False, True, True, False]
+
+def test_without_a_password_the_user_name_of_curl_is_the_key(repo, monkeypatch, tmp_path):
+    folder, _, commit = repo
+    what, word, url = "Secret in code: Dangerous condition", "Secret in code: Variable Naming", "https://a.b/c"
+    lines = [(f"curl -u 'key1:' {url}", url, what, "key1"), (f"curl -u key2: '{url}'", url, what, "key2"), ('curl -u "key3:"  -X POST', "-X", what, "key3"), (f"curl -u key4 {url}", "//a.b/c", what, "key4"), (f'curl -u key5 "http://a.b"', "//a.b", what, "key5"), (f"curl -u  key6:x {url}", "x", what, "key6"),
+             ("curl -u joe:ab c", "ab", what, "ab"), ("curl -u 'joe:ab' c", "ab", what, "ab"), ("curl -u joe:'ab' c", "ab", what, "ab"), ('curl -u "$USER":"y" c', "y", what, "y"), (f"  -u key7: {url}", url, what, "key7"), ("curl -x -u -d ab", "ab", what, "ab"),
+             (f"curl -u joe: {url}", url, word, url)]  # its other rules are left as they are
+    commit(a__sh="".join(f"{line}\n" for line, *_ in lines))
+    look, _ = sure_of(folder, monkeypatch, tmp_path, *(["a.sh", n, (at := line.rindex(text)) + 1, n, at + len(text) + 1, 10, rule] for n, (line, text, rule, _) in enumerate(lines, 1)))
+    assert [h["Secret"] for h in look()] == [secret for *_, secret in lines]
+
+def test_a_key_on_the_edge_is_likely(repo, monkeypatch):
+    folder, rules, commit = repo
+    noon = datetime.datetime.combine(datetime.date.today(), datetime.time(12), datetime.timezone.utc)
+    jwt = lambda day: "eyJhbGciOiJIUzI1NiJ9." + base64.urlsafe_b64encode(json.dumps({"exp": (noon + datetime.timedelta(day)).timestamp()}).encode()).decode().strip("=") + ".c2ln"
+    found = [("generic-api-key", "a7c3e9f1" * 4, 3.0), ("generic-api-key", "a7c3e9f2" * 4, 2.99), ("generic-api-key", "kq7Zp2Wm9xTb", 3.5), ("jwt", jwt(0), 5), ("jwt", jwt(-1), 5)]
+    commit(a__py="".join(f'k = "{secret}"\n' for _, secret, _ in found))
+    monkeypatch.setattr(keys, "gitleaks", lambda *a: [{"RuleID": rule, "Secret": secret, "File": "a.py", "StartLine": n, "EndLine": n, "Commit": "HEAD", "Date": "2026-01-01", "Entropy": random} for n, (rule, secret, random) in enumerate(found, 1)])
+    assert [(r["kind"], r["places"][0]["line"]) for r in keys.key_matches(str(folder), str(rules), CHOICES)[0]] == [("Key", 1), ("Key", 3), ("Key", 4), ("Unlikely key", 5)]
+
+@needs_gitleaks
+def test_a_file_with_a_solved_conflict_keeps_its_name(repo):
+    folder, rules, commit = repo
+    git = lambda *a: subprocess.run(["git", "-C", folder, "-c", "user.name=T", "-c", "user.email=t@example.com", *a], capture_output=True)
+    lock = lambda one, two: write(folder, **{"ios/Podfile.lock": f"SPEC CHECKSUMS:\n  DemoAuth: {one}\n", "b/ios/Podfile.lock": f"SPEC CHECKSUMS:\n  DemoToken: {one[::-1]}\n", "b/a.yaml": f"api_token: {two}\n"}) or commit(x=one)
+    lock("a" * 40, 1); git("checkout", "-qb", "side"); lock("b" * 40, 2); git("checkout", "-q", "-"); lock("c" * 40, 3); git("merge", "side")
+    write(folder, **{"b/b.yaml": f"api_token: {HASH[20:] + HASH[:20]}\n"})
+    lock(HASH, HASH[10:] + HASH[:10])
+    (folder / "b/b.yaml").unlink(); commit(x="1")
+    rows, _ = keys.key_matches(str(folder), str(rules), CHOICES)
+    assert sorted((r["kind"], p["file"], p["line"], p["latest"]) for r in rows for p in r["places"]) == [("Key", "b/a.yaml", 1, True), ("Key", "b/b.yaml", 1, False), ("Unlikely key", "b/ios/Podfile.lock", 2, True), ("Unlikely key", "ios/Podfile.lock", 2, True)]
+
+def test_deepsecrets_works_where_unix_sockets_are_not_allowed_and_says_why_it_failed(monkeypatch, tmp_path):
+    (tmp_path / "bin").mkdir()
+    def fake(then):
+        (tmp_path / "bin" / "deepsecrets").write_text(f"""#!/bin/sh
+case "$*" in *"--multiprocessing-context spawn"*) ;; *) echo "PermissionError: [Errno 1] Operation not permitted" >&2; exit 1 ;; esac
+while [ "$1" != --outfile ]; do shift; done
+echo "[*] Looking for files"
+{then}
+""")
+        (tmp_path / "bin" / "deepsecrets").chmod(0o700)
+        return deep.run(str(tmp_path))
+    monkeypatch.setattr(deep, "HOME", str(tmp_path))
+    monkeypatch.setitem(deep.PLAIN, "COLUMNS", "80")
+    assert fake("""echo '{"runs": [{"results": []}]}' > "$2\"""") == []
+    warned = 'printf "/lib/tracker.py:400: UserWarning: ResourceError: 1 leaked\n  warnings.warn(" >&2; '
+    for then, why in (("echo '[!] Scan stopped: OSError: No space'; echo 'ValueError: x' >&2; exit 1", "Scan stopped: OSError: No space"), ('echo "[!] $NO_COLOR $TERM $COLUMNS $LINES"; exit 1', "1 dumb 1000 100"),
+                      (f"printf '  raise ValueError: x\nssl.SSLError: bad\nqueue.Full: y\n' >&2; {warned} exit 1", "ssl.SSLError: bad"), (f"echo 'Exception: x' >&2; {warned} kill -9 $$", "stopped by SIGKILL"),
+                      ("printf 'Exception: x\nodd\n' >&2; exit 1", "Exception: x"), ("printf 'odd\nkind\n' >&2; exit 1", "kind"), ("exit 1", "[*] Looking for files"), ("exit 0", "[*] Looking for files")):
+        with pytest.raises(OSError) as e:
+            fake(then)
+        assert str(e.value) == why
+    assert deep.reason(subprocess.CompletedProcess([], 1, "", "")) == ""
+
+def test_a_scan_says_why_deepsecrets_failed_and_lists_a_finding_of_two_tools_once(repo, monkeypatch, tmp_path):
+    folder, _, commit = repo
+    write(folder, **{".github/workflows/ci.yml": "on: push\njobs:\n  a:\n    uses: demo/ci/.github/workflows/a.yml@main\n    secrets: inherit\n  b: {uses: demo/ci/.github/workflows/b.yml@main, secrets: inherit}\n"})
+    commit(x="1")
+    rule = {"id": "secrets-inherit", "languages": ["yaml"], "message": "Passes on every secret", "severity": "ERROR", "pattern": "x", "metadata": {"category": "security", "confidence": "HIGH"}}
+    write(tmp_path / "rules", **{"yaml/ci/secrets-inherit.yaml": json.dumps({"rules": [rule]}), "config/gitleaks.toml": ""})
+    at = lambda kind, row: {"symbolic": {"kind": kind, "key": {"Local": {"verbatim_path": "./demo/.github/workflows/ci.yml"}}}, "concrete": {"location": {"start_point": {"row": row}}}}
+    zizmor = [{"ident": ident, "desc": "d", "url": "u", "determinations": {"confidence": "High", "severity": "Medium"}, "locations": [at(kind, row) for kind, row in rows]}
+              for ident, rows in (("secrets-inherit", [("Hidden", 2), ("Primary", 3), ("Related", 4)]), ("secrets-inherit", [("Primary", 5)]), ("unpinned-uses", [("Hidden", 2), ("Related", 4), ("Primary", 3)]))]
+    semgrep = {"results": [{"path": "demo/.github/workflows/ci.yml", "check_id": "yaml.ci.secrets-inherit.secrets-inherit", "start": {"line": 5}, "end": {"line": 5}}], "errors": []}
+    def broken(*a):
+        raise why
+    for module, name, fake in ((deep, "install", lambda say: None), (deep, "matches", broken), (github, "fetch_rules", lambda *a: (str(tmp_path / "rules"), str(tmp_path / "rules" / "config" / "gitleaks.toml"), str(tmp_path / "none"))), (github, "fetch_exploited", lambda *a: set()),
+                               (keys, "gitleaks", lambda *a: [{"RuleID": "generic-api-key", "Secret": "jobs", "File": ".github/workflows/ci.yml", "StartLine": 2, "EndLine": 2, "Commit": "HEAD", "Date": "2026-01-01", "Entropy": 3.6, "Sure": 1}]), (code, "semgrep", lambda *a: (semgrep, "")), (code, "zizmor", lambda *a: (zizmor, "")), (cves, "osv_scanner", lambda *a: ([], {}, []))):
+        monkeypatch.setattr(module, name, fake)
+    for why, said in ((OSError(f"Traceback\n  bind(address)\nPermissionError: {fake_key(1)} not permitted\n"), f"failed (PermissionError: {keys.DOTS} not permitted)"), (ValueError("\n"), "failed (ValueError)"), (subprocess.TimeoutExpired("deepsecrets", 9), "took too long")):
+        data = scan.scan(str(tmp_path / "vulnt"), tomllib.load(open(f"{ROOT}/vulnt.toml", "rb")), lambda step: None, str(folder))
+        assert data["summary"]["incomplete"] == {"demo": [f"DeepSecrets {said}, so some leaked passwords may be missing"]}
+        assert f"demo: DeepSecrets {said}, so" in report.render(data)
+    assert [(m["rule"], m["tool"], m["level"], m["line"], m["places"]) for m in data["matches"]] == [("secrets-inherit", "Semgrep, zizmor", "High", 5, 1), ("secrets-inherit", "zizmor", "Medium", 6, 1), ("unpinned-uses", "zizmor", "Medium", 4, 1), ("generic-api-key", "DeepSecrets", "", 2, 1)]
+    assert [report.render(data).count(f"ci.yml:{line}") for line in (4, 5, 6)] == [1, 1, 1]
