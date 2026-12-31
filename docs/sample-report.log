@@ -37,11 +37,11 @@ gone.
 
 RISKY CODE
 ==========
-Found by Semgrep and zizmor in the latest version of each repo, most serious first. The descriptions and
+Found by Opengrep and zizmor in the latest version of each repo, most serious first. The descriptions and
 levels are theirs. These are places to look at, not proof of a hole. 14 code files left out: tests, copied-in
 libraries, minified and very large files.
 
-  run-shell-injection / template-injection  [Semgrep, zizmor, high]  1 place
+  run-shell-injection / template-injection  [Opengrep, zizmor, high]  1 place
   Using variable interpolation `${{...}}` with `github` context data in a `run:` step could allow an attacker
   to inject their own code into the runner.
     storefront (private)
@@ -120,7 +120,7 @@ REPOS
 
 LANGUAGES
 =========
-Semgrep used 605 security rules. A language with 0 rules isn't checked for risky code.
+Opengrep used 605 security rules. A language with 0 rules isn't checked for risky code.
 
   Language    Files  Repos  Rules
   ----------  -----  -----  -----

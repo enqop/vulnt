@@ -1,6 +1,6 @@
-"""Run: .venv/bin/python -m pip install pytest && .venv/bin/python -m pytest -q    (the key tests need gitleaks)"""
-import datetime, json, os, random, shutil, string, subprocess, tomllib
-import pytest
+"""Run: .venv/bin/python -m pip install pytest && .venv/bin/python -m pytest -q    (the key tests need gitleaks, and the Opengrep test needs one ./vulnt run, which downloads it)"""
+import datetime, fcntl, hashlib, json, os, random, shutil, stat, string, subprocess, tomllib
+import pytest, yaml
 from scanner import __main__ as command, code, compare, cves, deep, keys, report, repos as github, scan, setup, tree, updates
 
 BODY = """This PR contains the following updates:
@@ -110,7 +110,7 @@ def test_renovate_dashboard_and_setup():
 
 def test_same_lines_from_two_tools_are_one_finding():
     at = {("ci.yml", 3)}
-    assert code.merge({("demo", "a"): at}, {("demo", "b"): at}) == {("demo", "a / b"): ("Semgrep, zizmor", at)}
+    assert code.merge({("demo", "a"): at}, {("demo", "b"): at}) == {("demo", "a / b"): ("Opengrep, zizmor", at)}
     assert len(code.merge({("demo", "a"): at}, {("demo", "b"): {("ci.yml", 4)}})) == 2
 
 # ---------- keys ----------
@@ -217,6 +217,7 @@ def test_report():
     assert "1 likely key\n    demo (public): github-pat in a.py, line 1" in top
     assert "1 known vulnerability in active repos: 1 critical\n    demo: left-pad 1.0.0, score 9.8, fixed in 1.2.0" in top
     assert "1 repo no longer in your GitHub list: old" in top and "0 of 4" in text and "Fix: 1.2.0, no pull request yet" in text and "\x1b" not in text
+    assert "Found by Opengrep and zizmor in the latest version" in text and "Opengrep used 1 security rule." in text and "Semgrep" not in text
 
 # ---------- one repo, or an organization ----------
 
@@ -316,9 +317,109 @@ def test_semgrep_is_not_run_again_for_the_same_code(repo, monkeypatch, tmp_path)
     commit(a__py="one\ntwo\nthree\n"); look()
     rules.write_text("other"); look()
     assert len(ran) == 3
+    monkeypatch.setattr(code, "VERSION", "another", raising=False); look(); look()
+    assert len(ran) == 4  # another Opengrep can find other things
     report["errors"][0]["type"] = "Timeout"
     commit(a__py="four\nfive\n"); look(); look()
-    assert len(ran) == 5  # it ran out of time, so it gets another try
+    assert len(ran) == 6  # it ran out of time, so it gets another try
+
+def test_data_is_followed_between_functions_except_in_python(tmp_path):
+    for lang in ("java", "python", "ruby"):
+        (tmp_path / lang / "lang").mkdir(parents=True)
+        (tmp_path / lang / "lang" / "sqli.yaml").write_text(json.dumps({"rules": [{"id": "sqli", "languages": [lang], "message": "m", "severity": "ERROR", "mode": "taint", "options": {"symbolic_propagation": True},
+                                                                                  "pattern-sources": [{"pattern": "request.params"}], "pattern-sinks": [{"pattern": "run($X)"}], "metadata": {"category": "security", "confidence": "HIGH"}}]}))
+    kept = code.choose_rules([str(tmp_path)], str(tmp_path / "out.yml"), {"confidence": ["HIGH"], "audit_rules": False})
+    assert kept == yaml.safe_load((tmp_path / "out.yml").read_text())["rules"]  # what the scan reads is what was chosen
+    java, python, ruby = kept
+    assert java["options"] == ruby["options"] == {"symbolic_propagation": True, "taint_intrafile": True} and python["options"] == {"symbolic_propagation": True}
+    assert java["pattern-sources"] == python["pattern-sources"] == [{"pattern": "request.params"}]  # only Ruby's patterns are written out for Opengrep
+
+def test_ruby_patterns_match_calls_with_arguments_as_in_semgrep(tmp_path):
+    both = lambda text: {"pattern-either": [{"pattern": text}, {"pattern": f"{text}(...)"}]}
+    rule = {"id": "weak", "languages": ["ruby"], "message": "Digest::SHA1.new", "metadata": {"category": "security", "confidence": "HIGH"},
+            "patterns": [{"pattern-either": [{"pattern": "Digest::SHA1.$FUNC"}, {"pattern": " $X.html_safe\n"}, {"pattern": 'OpenSSL::HMAC.$FUNC("sha1",...)'}, {"pattern": "params"}, {"pattern": "permit!"}]},
+                         {"pattern-not": "Rails.env"}, {"metavariable-pattern": {"metavariable": "$X", "pattern": "a.b?.c!"}}]}
+    want = [{"pattern-either": [both("Digest::SHA1.$FUNC"), {"pattern-either": [{"pattern": " $X.html_safe\n"}, {"pattern": "$X.html_safe(...)"}]}, {"pattern": 'OpenSSL::HMAC.$FUNC("sha1",...)'}, {"pattern": "params"}, {"pattern": "permit!"}]},
+            {"pattern-not": "Rails.env"}, {"metavariable-pattern": {"metavariable": "$X", **both("a.b?.c!")}}]
+    assert code.with_arguments(rule) == {**rule, "patterns": want}
+    assert code.with_arguments({"pattern": "A.b"}) == both("A.b") and code.with_arguments({"pattern": "A.b c"}) == {"pattern": "A.b c"}
+    (tmp_path / "ruby" / "lang").mkdir(parents=True)
+    (tmp_path / "ruby" / "lang" / "weak.yaml").write_text(json.dumps({"rules": [rule]}))
+    assert code.choose_rules([str(tmp_path)], str(tmp_path / "out.yml"), {"confidence": ["HIGH"], "audit_rules": False})[0]["patterns"] == want
+
+def test_only_the_opengrep_that_was_tested_is_kept(monkeypatch, tmp_path, capfd):
+    curl, asked, path, said = tmp_path / "bin" / "curl", tmp_path / "asked", tmp_path / "tools" / "opengrep", []
+    curl.parent.mkdir()
+    curl.write_text('#!/bin/sh\necho "$@" >> "$ASKED"\nif [ -n "$FAILS" ]; then echo "curl: (22) error 404" >&2; exit 22; fi\nwhile [ "$1" != -o ]; do shift; done\nprintf engine > "$2"\n')
+    curl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{curl.parent}:{os.environ['PATH']}")
+    monkeypatch.setenv("ASKED", str(asked))
+    monkeypatch.setattr(code.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(code.platform, "machine", lambda: "x86_64")
+    install = lambda: code.install(said.append, str(path))
+    with pytest.raises(SystemExit, match="Opengrep could not be downloaded, so nothing was scanned: it isn't the file that Vulnt was tested with"):
+        install()
+    monkeypatch.setitem(code.BUILDS, ("Linux", "x86_64"), ("linux_x86", hashlib.sha256(b"engine").hexdigest()))
+    monkeypatch.setenv("FAILS", "yes")
+    with pytest.raises(SystemExit, match=r"Opengrep could not be downloaded, so nothing was scanned: curl: \(22\) error 404"):
+        install()
+    assert os.listdir(path.parent) == []  # neither another file nor half a file stays
+    monkeypatch.delenv("FAILS")
+    install()
+    assert path.read_text() == "engine" and stat.S_IMODE(path.stat().st_mode) == 0o755 and os.listdir(path.parent) == ["opengrep"]
+    install()  # it is there, so nothing is downloaded
+    assert asked.read_text().splitlines() == [f"-fsSL --retry 3 -o {path}.{os.getpid()} https://github.com/opengrep/opengrep/releases/download/v{code.VERSION}/opengrep_linux_x86"] * 3
+    assert said == ["Downloading Opengrep (only needed once)"] * 3 and capfd.readouterr() == ("", "")
+    monkeypatch.setattr(code.platform, "machine", lambda: "riscv64")
+    with pytest.raises(SystemExit, match="Opengrep has no build for Linux on riscv64, so nothing was scanned"):
+        code.install(said.append, str(tmp_path / "tools" / "other"))
+    assert len(said) == 3 and len(asked.read_text().splitlines()) == 3
+    assert set(code.BUILDS) == {("Darwin", "arm64"), ("Darwin", "x86_64"), ("Linux", "x86_64"), ("Linux", "aarch64")} and code.ENGINE == f"{ROOT}/.venv/bin/opengrep-{code.VERSION}"
+
+def test_the_rules_run_in_the_opengrep_that_was_downloaded(monkeypatch, tmp_path):
+    engine = tmp_path / "opengrep"
+    engine.write_text('#!/bin/sh\necho "$@" > asked\nwhile [ "$1" != --output ]; do shift; done\necho \'{"results": [], "errors": []}\' > "$2"\n')
+    engine.chmod(0o755)
+    monkeypatch.setattr(code, "ENGINE", str(engine), raising=False)
+    assert code.semgrep(str(tmp_path), ["demo"], "rules.yml", str(tmp_path)) == ({"results": [], "errors": []}, "")
+    asked = (tmp_path / "asked").read_text().split()
+    assert asked[0] == "scan" and "--disable-nosem" in asked and asked[-4:] == ["--output", f"{tmp_path}/semgrep.json", "--", "demo"]
+    assert not {"--metrics", "--disable-version-check"} & set(asked)  # Opengrep sends nothing home, and stops at a flag that it doesn't know
+
+def test_opengrep_itself(repo, tmp_path):
+    if not os.path.exists(code.ENGINE):  # tests download nothing: a scan fetches it, and where GitHub can't be reached nothing can
+        pytest.skip("Opengrep isn't downloaded yet")
+    folder, _, commit = repo
+    rules = {"java/lang/sqli.yaml": {"id": "sqli", "languages": ["java"], "mode": "taint", "pattern-sources": [{"pattern": "$R.getParameter(...)"}], "pattern-sinks": [{"pattern": "$S.execute(...)"}]},
+             "ruby/lang/sha1.yaml": {"id": "sha1", "languages": ["ruby"], "pattern": "Digest::SHA1.$FUNC"}}
+    for name, rule in rules.items():
+        (tmp_path / "rules" / name).parent.mkdir(parents=True)
+        (tmp_path / "rules" / name).write_text(json.dumps({"rules": [rule | {"message": "m", "severity": "ERROR", "metadata": {"category": "security", "confidence": "HIGH"}}]}))
+    java = ["class A {", "  void real(HttpServletRequest request, Statement s) throws Exception {", '    String q = keep(request.getParameter("q"));', '    s.execute("select " + q);  // noopengrep', "  }",
+            "  void safe(HttpServletRequest request, Statement s) throws Exception {", '    String q = drop(request.getParameter("q"));', '    s.execute("select " + q);', "  }",
+            "  String keep(String q) { return q; }", '  String drop(String q) { return "fixed"; }', "}", ""]
+    commit(A__java="\n".join(java), a__rb="x = Digest::SHA1.hexdigest 'abc'  # nosemgrep\n", __semgrepignore="A.java\n", __opengrepignore="a.rb\n")
+    kept = code.choose_rules([str(tmp_path / "rules")], str(tmp_path / "out.yml"), {"confidence": ["HIGH"], "audit_rules": False})
+    code.own_ignores(str(tmp_path), "demo", github.files_in(str(folder)), [])
+    spots, scanned = code.semgrep_matches(str(tmp_path), ["demo"], str(tmp_path / "out.yml"), {r["id"] for r in kept}, str(tmp_path), {"skip_files": [], "skip_folders": []}, pytest.fail, pytest.fail)
+    # the helper that returns a fixed text is safe, the repo's own ignore files and comments don't count, and Ruby's call with an argument is found
+    assert spots == {("demo", "java.lang.sqli.sqli"): {("A.java", 4)}, ("demo", "ruby.lang.sha1.sha1"): {("a.rb", 1)}} and {"demo/A.java", "demo/a.rb"} <= scanned
+
+def test_opengrep_is_only_downloaded_by_the_scan_that_runs(monkeypatch, tmp_path):
+    did = []
+    monkeypatch.setattr(command, "ROOT", str(tmp_path))
+    monkeypatch.setattr(command.shutil, "which", lambda tool: None if tool == "semgrep" else f"/bin/{tool}")
+    monkeypatch.setattr(command.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "8.30.0", ""))
+    monkeypatch.setattr(code, "install", lambda say: did.append("install"), raising=False)
+    data = results()
+    data["summary"]["incomplete"] = {}
+    monkeypatch.setattr(scan, "scan", lambda *a: did.append("scan") or data)
+    assert command.main([]) == 0 and did == ["install", "scan"]  # Semgrep itself isn't needed any more
+    with open(tmp_path / "work" / "lock", "w") as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(SystemExit, match="Another scan is still running"):
+            command.main([])
+    assert did == ["install", "scan"]  # the scan that has to wait downloads nothing
 
 def test_one_bad_repo_does_not_stop_the_others():
     failed, run = [], lambda group: (None, "boom") if "bad" in group else (group, "")

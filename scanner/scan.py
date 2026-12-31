@@ -148,7 +148,7 @@ def scan(root, choices, say, target=""):
             versions[(r, version)] = shelf.add(folder(r), tree)
     each(keep_all, ready)
 
-    say("Running Gitleaks, DeepSecrets, Semgrep, zizmor and OSV-Scanner")
+    say("Running Gitleaks, DeepSecrets, Opengrep, zizmor and OSV-Scanner")
     for old in set(os.listdir(f"{work}/deepsecrets") if os.path.isdir(f"{work}/deepsecrets") else ()) - {f"{r}.json" for r in ready}:
         os.remove(f"{work}/deepsecrets/{old}")
     key_rules = keys.wider(gitleaks_rules, f"{tmp}/gitleaks.toml", choices["keys"])
@@ -169,7 +169,7 @@ def scan(root, choices, say, target=""):
         rules = code.choose_rules((semgrep_rules, python_rules), f"{tmp}/rules.yml", choices["code"])
         for r in ready:
             code.own_ignores(home, r, files[r], choices["code"].get("skip_folders", []))
-        semgrep = pool.submit(code.semgrep_matches, home, ready, f"{tmp}/rules.yml", {x["id"] for x in rules}, tmp, choices["code"], warnings.append, lambda r, why: failed(r, f"Semgrep failed, so risky code is unknown: {why.splitlines()[-1] if why else ''}"))
+        semgrep = pool.submit(code.semgrep_matches, home, ready, f"{tmp}/rules.yml", {x["id"] for x in rules}, tmp, choices["code"], warnings.append, lambda r, why: failed(r, f"Opengrep failed, so risky code is unknown: {why.splitlines()[-1] if why else ''}"))
         zizmor = pool.submit(code.workflow_matches, home, {r: files[r] for r in ready}, choices["code"], warnings.append, lambda r, why: failed(r, f"zizmor failed, so its workflows weren't checked: {why.splitlines()[-1] if why else ''}"))
         osv = pool.submit(cves.osv_scanner, work, "trial", warnings.append, f"{shared}/osv")
         for r, (rows, found) in zip(ready, pool.map(find_keys, ready)):

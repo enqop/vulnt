@@ -4,7 +4,7 @@ import collections, json, math, os, re, subprocess, sys, tempfile
 from .repos import PLAIN, blame, git
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HOME = f"{ROOT}/.venv-keys"  # it needs other versions of the packages that Semgrep uses, so it lives in its own folder
+HOME = f"{ROOT}/.venv-keys"  # it needs its own versions of many packages, so it lives in its own folder
 
 def install(say, home=HOME, wanted=f"{ROOT}/requirements-keys.txt"):
     """Installs the version that Vulnt was tested with, once."""

@@ -3,7 +3,6 @@ Run: .venv/bin/python tests/benchmark.py        Downloads about 250 MB into work
 import collections, csv, os, re, sys, tomllib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-os.environ["PATH"] = f"{ROOT}/.venv/bin:{os.environ['PATH']}"
 from scanner import code, repos
 
 SETS = {"BenchmarkJava": "expectedresults-1.2.csv", "BenchmarkPython": "expectedresults-0.1.csv"}
@@ -13,6 +12,7 @@ NEAR = {22: {22, 23, 73}, 78: {78, 77, 88}, 89: {89, 915, 564}, 94: {94, 95, 96}
 def main():
     home, work = f"{ROOT}/work/benchmark", f"{ROOT}/work"
     os.makedirs(home, exist_ok=True)
+    code.install(print)
     for name in SETS:
         if not os.path.isdir(f"{home}/{name}") and repos.run("clone", "-q", "--depth", "1", f"https://github.com/OWASP-Benchmark/{name}", f"{home}/{name}").returncode:
             sys.exit(f"{name} could not be downloaded")

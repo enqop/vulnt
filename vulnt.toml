@@ -15,7 +15,7 @@ placeholder = 'example|placeholder|change[-_ ]?me|replace[-_ ]?me|dummy|your[-_ 
 sure_enough = 5            # how sure DeepSecrets must be, from 0 to 10. What it is less sure of is listed as an unlikely key
 
 [code]
-confidence = ["MEDIUM", "HIGH"]    # which Semgrep and zizmor findings to use, by the tools' own confidence. Adding "LOW" finds more, and much more that is harmless
+confidence = ["MEDIUM", "HIGH"]    # which findings of Semgrep's rules and zizmor to use, by their makers' own confidence. Adding "LOW" finds more, and much more that is harmless
 audit_rules = false                # true adds Semgrep's "have a look here" rules, which find many harmless lines
 skip_files = ["gradlew", "*/gradlew", "mvnw", "*/mvnw", "*/Pods/*"]    # stock build scripts and copied-in libraries
 # Not checked for risky code, in the way .gitignore writes it. A repo's own .semgrepignore doesn't count.

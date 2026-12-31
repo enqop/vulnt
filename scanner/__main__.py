@@ -11,11 +11,11 @@
 Ends with 0 when everything was checked, 1 when the scan failed or a repo could not be checked in full, 2 when the command is wrong."""
 import argparse, fcntl, os, re, shutil, subprocess, sys, tomllib
 from datetime import datetime
-from . import report, scan
+from . import code, report, scan
 from .cves import LEVELS
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TOOLS = {"git": "git", "gh": "gh", "gitleaks": "gitleaks", "osv-scanner": "osv-scanner", "semgrep": "", "zizmor": ""}
+TOOLS = {"git": "git", "gh": "gh", "gitleaks": "gitleaks", "osv-scanner": "osv-scanner", "zizmor": ""}
 
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]*"  # these names become folders, so nothing else is let through
 FAIL = ("keys", "exploited", "critical", "high", "medium", "low")
@@ -107,7 +107,9 @@ def main(args):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit("Another scan is still running")
-    data = scan.scan(ROOT, settings(), lambda step: print(f"{step}...", file=sys.stderr, flush=True), target)
+    say = lambda step: print(f"{step}...", file=sys.stderr, flush=True)
+    code.install(say)  # only here, so a scan itself never downloads a program
+    data = scan.scan(ROOT, settings(), say, target)
     text = report.render(data)
     os.makedirs(f"{base}/reports", exist_ok=True)
     path = f"{base}/reports/{datetime.fromisoformat(data['summary']['date']):%Y-%m-%d_%H%M%S}.log"

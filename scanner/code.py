@@ -1,7 +1,7 @@
-"""Finds risky code with Semgrep's public security rules and EyalSec's for Python, and risky GitHub Actions workflows with zizmor, in the latest version of each repo."""
-import collections, fnmatch, glob, hashlib, json, os, re, subprocess
+"""Finds risky code with Semgrep's public security rules and EyalSec's for Python, and risky GitHub Actions workflows with zizmor, in the latest version of each repo.
+The rules run in Opengrep, the open fork of Semgrep, because it follows data from one function into another in the same file."""
+import collections, fnmatch, glob, hashlib, json, os, platform, re, subprocess, sys
 from collections import defaultdict
-from importlib import metadata
 import yaml
 from .keys import in_tests, shown
 from .repos import PLAIN, blame, git
@@ -9,6 +9,19 @@ from .repos import PLAIN, blame, git
 LANGUAGES = {"py": "python", "js": "javascript", "jsx": "javascript", "mjs": "javascript", "cjs": "javascript", "ts": "typescript", "tsx": "typescript", "java": "java", "kt": "kotlin", "php": "php",
              "go": "go", "rb": "ruby", "cs": "csharp", "c": "c", "cpp": "cpp", "rs": "rust", "swift": "swift", "sh": "bash", "scala": "scala", "dart": "dart", "liquid": "liquid", "gd": "gdscript"}
 SAME = {"ts": "typescript", "js": "javascript", "kt": "kotlin", "C#": "csharp", "py": "python"}
+
+BARE = re.compile(r"[$\w:]+(\.[$\w?!]+)+")  # a pattern that names a method and no arguments, such as Digest::SHA1.$FUNC
+
+def with_arguments(x):
+    """In Ruby, Semgrep matches such a pattern with a call that has arguments too, and the rules are written for that. Opengrep only does without them, so it gets both forms."""
+    if isinstance(x, list):
+        return [with_arguments(v) for v in x]
+    if not isinstance(x, dict):
+        return x
+    x = {k: with_arguments(v) for k, v in x.items()}
+    if BARE.fullmatch(str(x.get("pattern", "")).strip()):
+        x["pattern-either"] = [{"pattern": x["pattern"]}, {"pattern": f"{x.pop('pattern').strip()}(...)"}]
+    return x
 
 def choose_rules(folders, out, choices):
     """folders: where the rules are. Writes the chosen security rules to one file and returns them. Different rules can share a name, so each one gets its path in front."""
@@ -27,6 +40,10 @@ def choose_rules(folders, out, choices):
             if (m.get("category") == "security" and str(m.get("confidence", "")).upper() in confidence and name not in seen
                     and (choices["audit_rules"] or "audit" not in (m.get("subcategory") or []))):
                 seen.add(name)
+                if "ruby" in r["languages"]:
+                    r = with_arguments(r)
+                if "python" not in r["languages"]:  # on the OWASP Benchmark for Python that found 7 more holes and flagged 9 more safe cases, so Python rules stay within one function
+                    r = {**r, "options": {**(r.get("options") or {}), "taint_intrafile": True}}
                 keep.append({**r, "id": name})
     with open(out, "w") as f:
         yaml.dump({"rules": keep}, f, Dumper=DUMPER, allow_unicode=True, sort_keys=False, width=10**6)
@@ -36,8 +53,40 @@ LOADER, DUMPER = getattr(yaml, "CSafeLoader", yaml.SafeLoader), getattr(yaml, "C
 short = lambda rule: rule.rsplit(".", 1)[-1]  # the name that Semgrep's makers gave a rule, without its path
 BIG = 1_000_000  # larger files are data or bundles
 
+VERSION = "2.2.0"  # of Opengrep. The sums are the SHA-256 of its release files, so change them together
+BUILDS = {("Darwin", "arm64"): ("osx_arm64", "d7883ca87e3f6370cf3c86719ac478c688bbc91a6a959b52ed513b4e55f26618"),
+          ("Darwin", "x86_64"): ("osx_x86", "764387bef0eab6ce0ce211c4e7c515530a772c1bd08c28e6863963bbe77035fc"),
+          ("Linux", "x86_64"): ("linux_x86", "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74"),
+          ("Linux", "aarch64"): ("linux_aarch64", "135a399a546e555f386dec49fd66ccd4a569245d0e304b0109974c98d97470ca")}
+ENGINE = f"{os.path.dirname(os.path.dirname(os.path.abspath(__file__)))}/.venv/bin/opengrep-{VERSION}"
+
+def install(say, path=ENGINE):
+    """Downloads the Opengrep that Vulnt was tested with, once. A file that isn't exactly that one is never kept and never run."""
+    if os.path.exists(path):
+        return
+    build = BUILDS.get((platform.system(), platform.machine()))
+    if not build:
+        sys.exit(f"Opengrep has no build for {platform.system()} on {platform.machine()}, so nothing was scanned")
+    say("Downloading Opengrep (only needed once)")
+    new = f"{path}.{os.getpid()}"  # its own name, so two first runs at once can't spoil each other's file
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:  # curl, because it trusts the same certificates as the rest of this computer
+        p = subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", new, f"https://github.com/opengrep/opengrep/releases/download/v{VERSION}/opengrep_{build[0]}"], capture_output=True, text=True, timeout=1800)
+        if p.returncode:
+            raise OSError(p.stderr.strip()[-300:])
+        with open(new, "rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != build[1]:
+                raise OSError("it isn't the file that Vulnt was tested with")
+        os.chmod(new, 0o755)
+        os.replace(new, path)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        sys.exit(f"Opengrep could not be downloaded, so nothing was scanned: {e}")
+    finally:
+        if os.path.exists(new):  # half a file, or another one
+            os.remove(new)
+
 def own_ignores(home, repo, files, skip):
-    """Semgrep skips what a repo's .semgrepignore says. The copy gets ours in its place, so that a repo can't hide its own code."""
+    """Opengrep skips what a repo's .semgrepignore says. The copy gets ours in its place, so that a repo can't hide its own code."""
     for f in files:
         if os.path.basename(f) == ".semgrepignore" and os.path.isfile(f"{home}/{repo}/{f}"):
             os.remove(f"{home}/{repo}/{f}")
@@ -45,10 +94,10 @@ def own_ignores(home, repo, files, skip):
         out.write("".join(f"{s}\n" for s in [".git/", *skip]))
 
 def semgrep(home, repos, rules, tmp):
-    """Semgrep's own report for these repos; None when it failed, and why. A copy holds only what is in Git, so .gitignore has nothing to add."""
+    """Opengrep's report, in Semgrep's format, for these repos; None when it failed, and why. A copy holds only what is in Git, so .gitignore has nothing to add."""
     out = f"{tmp}/semgrep.json"
     try:
-        p = subprocess.run(["semgrep", "scan", "--metrics", "off", "--disable-version-check", "--disable-nosem", "--no-git-ignore", "--json", "--quiet", "--timeout", "20", "--timeout-threshold", "0", "--max-target-bytes", str(BIG),
+        p = subprocess.run([ENGINE, "scan", "--disable-nosem", "--no-git-ignore", "--json", "--quiet", "--timeout", "20", "--timeout-threshold", "0", "--max-target-bytes", str(BIG),
                             "--config", rules, "--output", out, "--", *repos], cwd=home, env=PLAIN, capture_output=True, text=True, timeout=3600)
         if p.returncode:
             return None, (p.stderr or p.stdout).strip()[-1500:]
@@ -87,7 +136,7 @@ def in_groups(run, repos, failed, size=200):
                     one(r, why)
 
 def by_repo(report, group):
-    """{repo: what Semgrep found and read in it}, with only the names of rules, files and lines."""
+    """{repo: what Opengrep found and read in it}, with only the names of rules, files and lines."""
     split = lambda path: path.removeprefix("./").partition("/")[::2]
     found = {r: {"results": [], "unread": [], "scanned": [], "slow": False} for r in group}
     for x in report["results"]:
@@ -105,10 +154,10 @@ def by_repo(report, group):
     return found
 
 def semgrep_matches(home, ready, rules, names, tmp, choices, warn, failed):
-    """({(repo, rule): {(file, line)}}, {the files it read}) from Semgrep. names: the rules' full names.
-    What it said about a repo is kept, and used again as long as the repo, the rules and Semgrep are the same."""
+    """({(repo, rule): {(file, line)}}, {the files it read}) from Opengrep. names: the rules' full names.
+    What it said about a repo is kept, and used again as long as the repo, the rules and Opengrep are the same."""
     spots, unread, scanned = defaultdict(set), set(), set()
-    def full(check):  # Semgrep puts the folder of the rules file in front
+    def full(check):  # Opengrep puts the folder of the rules file in front
         parts = check.split(".")
         return next((n for i in range(len(parts)) if (n := ".".join(parts[i:])) in names), check)
     kept = f"{os.path.dirname(home)}/semgrep"
@@ -116,7 +165,7 @@ def semgrep_matches(home, ready, rules, names, tmp, choices, warn, failed):
     for old in {f.removesuffix(".json") for f in os.listdir(kept)} - set(ready):
         os.remove(f"{kept}/{old}.json")
     with open(rules, "rb") as f:
-        setting = hashlib.sha1(f.read() + repr((metadata.version("semgrep"), choices.get("skip_folders"), BIG, 2)).encode()).hexdigest()
+        setting = hashlib.sha1(f.read() + repr((VERSION, choices.get("skip_folders"), BIG, 2)).encode()).hexdigest()
     state = {r: f"{setting} {git(f'{home}/{r}', 'rev-parse', 'HEAD').strip()}" for r in ready}
     found = {}
     for r in ready:
@@ -150,7 +199,7 @@ def semgrep_matches(home, ready, rules, names, tmp, choices, warn, failed):
                 n = next((i for i in range(n, min(end, len(lines)) + 1) if "${{" in lines[i - 1]), n)
             spots[(r, rule)].add((f, n))
     if unread:
-        warn(f"Semgrep could not fully read {len(unread)} file{'s' * (len(unread) != 1)}, for example {min(unread)}")
+        warn(f"Opengrep could not fully read {len(unread)} file{'s' * (len(unread) != 1)}, for example {min(unread)}")
     return spots, scanned
 
 def zizmor(home, repos):
@@ -194,18 +243,18 @@ def rule_texts(rules):
 
 def merge(semgrep, zizmor):
     """{(repo, rule): (tool, places)}. When both tools flag exactly the same lines, that is one finding with both names."""
-    found = {k: ("Semgrep", at) for k, at in semgrep.items()}
+    found = {k: ("Opengrep", at) for k, at in semgrep.items()}
     for (r, rule), at in zizmor.items():
-        same = next((k for k, (tool, there) in found.items() if k[0] == r and tool == "Semgrep" and there == at), None)
+        same = next((k for k, (tool, there) in found.items() if k[0] == r and tool == "Opengrep" and there == at), None)
         if same:
             del found[same]
-            found[(r, f"{same[1]} / {rule}")] = ("Semgrep, zizmor", at)
+            found[(r, f"{same[1]} / {rule}")] = ("Opengrep, zizmor", at)
         else:
             found[(r, rule)] = ("zizmor", at)
     return found
 
 def not_read(files, scanned, rules):
-    """How many code files Semgrep left out, because they are tests, copied-in libraries, minified or very large."""
+    """How many code files Opengrep left out, because they are tests, copied-in libraries, minified or very large."""
     can = {SAME.get(l, l) for r in rules for l in r["languages"]}
     return sum(LANGUAGES.get(f.rsplit(".", 1)[-1].lower()) in can and f"{r}/{f}" not in scanned for r, names in files.items() for f in names if "." in os.path.basename(f))
 
